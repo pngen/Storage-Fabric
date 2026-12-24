@@ -10,6 +10,7 @@
 #include "storagefabric/model/placement.h"
 #include "storagefabric/storage/local_backend.h"
 #include "storagefabric/storage/synthetic_backend.h"
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <chrono>
@@ -41,6 +42,10 @@ void print_thru(const char* name, std::size_t bytes, double secs) {
     const double mib = (secs > 0.0) ? (static_cast<double>(bytes) / kMiB / secs) : 0.0;
     std::printf("  %-32s %12.1f MiB/s   %8.2f ms/wall\n", name, mib, secs * 1000.0);
 }
+
+// Operations that did not do their work make the numbers above them worthless.
+std::atomic<std::size_t> g_failed{0};
+void expect(bool done) { if (!done) g_failed.fetch_add(1, std::memory_order_relaxed); }
 
 std::vector<std::uint8_t> make_payload(std::size_t n, std::uint64_t seed) {
     std::vector<std::uint8_t> v(n);
@@ -143,8 +148,7 @@ int main() {
                 }
                 m.sort_chunks();
                 m.manifest_digest = payload_digest;
-                volatile bool ok = m.validate().ok();
-                (void)ok;
+                expect(m.validate().ok());
             }
         });
         std::printf("\n[manifest creation]\n");
@@ -175,8 +179,7 @@ int main() {
         const double s = time_seconds([&](){
             for (std::size_t i = 0; i < n; ++i) {
                 StoragePlan sp = plan(req);
-                volatile bool f = sp.feasible;
-                (void)f;
+                expect(sp.feasible);
             }
         });
         std::printf("\n[placement selection]\n");
@@ -187,16 +190,15 @@ int main() {
     {
         const std::size_t n = 200000;
         std::unordered_map<ContentDigest, BlobId> index;
+        std::vector<ContentDigest> digests;   // hashing is measured above, not here.
         for (std::size_t i = 0; i < 512; ++i) {
             const Bytes b = make_payload(4096, static_cast<std::uint64_t>(i));
-            index.emplace(ContentDigest::of(ByteSpan(b.data(), b.size())), BlobId(i + 1));
+            digests.push_back(ContentDigest::of(ByteSpan(b.data(), b.size())));
+            index.emplace(digests.back(), BlobId(i + 1));
         }
         const double s = time_seconds([&](){
             for (std::size_t i = 0; i < n; ++i) {
-                const Bytes b = make_payload(4096, static_cast<std::uint64_t>(i % 512));
-                auto it = index.find(ContentDigest::of(ByteSpan(b.data(), b.size())));
-                volatile bool hit = (it != index.end());
-                (void)hit;
+                expect(index.find(digests[i % 512]) != index.end());
             }
         });
         std::printf("\n[dedup lookup]\n");
@@ -210,9 +212,7 @@ int main() {
         for (std::size_t i = 0; i < 4096; ++i) catalog.emplace(ObjectId(i + 1), i);
         const double s = time_seconds([&](){
             for (std::size_t i = 0; i < n; ++i) {
-                auto it = catalog.find(ObjectId((i % 4096) + 1));
-                volatile bool hit = (it != catalog.end());
-                (void)hit;
+                expect(catalog.find(ObjectId((i % 4096) + 1)) != catalog.end());
             }
         });
         std::printf("\n[metadata lookup]\n");
@@ -231,9 +231,7 @@ int main() {
             for (std::size_t i = 0; i < n; ++i) {
                 auto r = ledger.reserve(StorageBackendId(1), 4096, ReservationGeneration(1),
                                         WorkerId(1), "bench");
-                if (r.ok()) {
-                    ledger.release(r.value().id, r.value().generation);
-                }
+                expect(r.ok() && ledger.release(r.value().id, r.value().generation).ok());
             }
         });
         std::printf("\n[reservation cycle]\n");
@@ -263,8 +261,7 @@ int main() {
         const double ws = time_seconds([&](){
             for (std::size_t i = 0; i < writes; ++i) {
                 const std::string key = "bench/w-" + std::to_string(i);
-                volatile auto r = local_be.put(ByteSpan(payload.data(), payload.size()), key);
-                (void)r;
+                expect(local_be.put(ByteSpan(payload.data(), payload.size()), key).ok());
             }
         });
         std::printf("\n[LOCAL MEASURED I/O]  (real filesystem; may include OS cache)\n");
@@ -275,8 +272,8 @@ int main() {
         const double rs = time_seconds([&](){
             for (std::size_t i = 0; i < reads; ++i) {
                 const std::string key = "bench/w-" + std::to_string(i);
-                volatile auto r = local_be.read(key);
-                (void)r;
+                const auto r = local_be.read(key);
+                expect(r.ok() && r.value().size() == payload.size());
             }
         });
         print_thru("local sequential read", rbytes, rs);
@@ -307,8 +304,7 @@ int main() {
         const double ss = time_seconds([&](){
             for (std::size_t i = 0; i < n; ++i) {
                 Bytes out;
-                volatile auto pr = serialize_snapshot(snap, out);
-                (void)pr;
+                expect(serialize_snapshot(snap, out).ok);
             }
         });
         print_ops("persistence serialize (ops/s)", n, ss);
@@ -316,14 +312,10 @@ int main() {
         const double ds = time_seconds([&](){
             for (std::size_t i = 0; i < n; ++i) {
                 MetadataSnapshot out;
-                volatile auto pr = deserialize_snapshot(ByteSpan(blob.data(), blob.size()), out);
-                (void)pr;
+                expect(deserialize_snapshot(ByteSpan(blob.data(), blob.size()), out).ok);
             }
         });
         print_ops("persistence recover (deserialize parser)", n, ds);
-        std::printf("  note: in this build deserialize_snapshot rejects its own blob with "
-                    "TrailingGarbage/metadata size mismatch (see README limitations); the number "
-                    "above is the parse/validate-path throughput.\n");
     }
 
     // ---- protocol encode/decode (ops/s) ----
@@ -337,8 +329,7 @@ int main() {
                 volatile std::size_t sz = c.size();
                 (void)sz;
                 std::size_t consumed = 0;
-                volatile auto d = decode_frame(ByteSpan(enc.data(), enc.size()), consumed);
-                (void)d;
+                expect(decode_frame(ByteSpan(enc.data(), enc.size()), consumed).ok());
             }
         });
         print_ops("protocol encode+decode", n, s);
@@ -365,12 +356,9 @@ int main() {
         const std::size_t reads = 20000;
         std::vector<std::thread> pool;
         auto worker = [&](std::size_t tid) {
-            std::size_t done = 0;
             for (std::size_t i = 0; i < reads / n_threads; ++i) {
                 const std::string key = "bench/r-" + std::to_string((tid + i) % 16);
-                volatile auto r = lb.read(key);
-                (void)r;
-                ++done;
+                expect(lb.read(key).ok());
             }
         };
         const double s = time_seconds([&](){
@@ -406,10 +394,8 @@ int main() {
         const double s = time_seconds([&](){
             for (std::size_t i = 0; i < n; ++i) {
                 const std::string key = "synth/k-" + std::to_string(i % 64);
-                volatile auto w = syn_be.put(ByteSpan(payload.data(), payload.size()), key);
-                (void)w;
-                volatile auto r = syn_be.read(key);
-                (void)r;
+                expect(syn_be.put(ByteSpan(payload.data(), payload.size()), key).ok());
+                expect(syn_be.read(key).ok());
             }
         });
         std::printf("\n[SYNTHETIC TIER]\n");
@@ -417,6 +403,10 @@ int main() {
         std::printf("  (in-memory deterministic model; explicitly labeled SYNTHETIC, not real remote I/O.)\n");
     }
 
+    if (g_failed.load() != 0) {
+        std::printf("\nBENCH_FAILED: %zu operations did not complete\n", g_failed.load());
+        return 1;
+    }
     std::printf("\nBENCH_DONE\n");
     return 0;
 }

@@ -55,6 +55,11 @@ double cost_class_score(const std::string& cls) {
     return 0.5;
 }
 
+// A number nobody observed is not presented as an observation.
+PlanFactorOrigin observed(double value, MeasurementKind provenance) {
+    return std::isnan(value) ? PlanFactorOrigin::UNKNOWN : static_cast<PlanFactorOrigin>(provenance);
+}
+
 bool is_available(const TierCandidate& c) { return c.health == Health::HEALTHY || c.health == Health::DEGRADED; }
 
 bool capacity_ok(const TierCandidate& c, std::uint64_t size) {
@@ -85,7 +90,12 @@ StoragePlan plan(const PlanRequest& req) {
 
         // ---- hard constraints ----
         std::vector<std::string> hard;
-        if (!is_available(c)) {
+        if (unsupported_kind) {
+            pc.viable = false;
+            pc.constraint = PlannerConstraint::UNSUPPORTED_OBJECT_CLASS;
+            hard.push_back("zero-size generic object");
+        }
+        if (pc.viable && !is_available(c)) {
             pc.viable = false;
             pc.constraint = PlannerConstraint::BACKEND_UNAVAILABLE;
             hard.push_back("backend unavailable (" + std::string(to_string(c.health)) + ")");
@@ -100,9 +110,9 @@ StoragePlan plan(const PlanRequest& req) {
             pc.constraint = PlannerConstraint::INSUFFICIENT_CAPACITY;
             hard.push_back("insufficient capacity");
         }
-        if (pc.viable && is_available(c) && c.health == Health::DEGRADED) {
+        if (pc.viable && c.health == Health::DEGRADED) {
             // degraded considered but flagged
-            pc.hard_violations.push_back("backend degraded (soft)");
+            hard.push_back("backend degraded (soft)");
         }
         // Durability requirement: a candidate is only durable if the tier is
         // persistent, or the failure domain supports it.
@@ -123,13 +133,13 @@ StoragePlan plan(const PlanRequest& req) {
         const double lat_good = latency_goodness(c.read_latency_s);
         const double lat_weight = 0.25;
         factors.push_back({"read_latency", lat_good * lat_weight, lat_weight,
-                           PlanConstraintKind::SOFT, static_cast<PlanFactorOrigin>(c.provenance),
-                           "measured/synthetic read latency"});
+                           PlanConstraintKind::SOFT, observed(c.read_latency_s, c.provenance),
+                           std::isnan(c.read_latency_s) ? "read latency unknown" : "read latency"});
         const double bw_good = throughput_goodness(c.write_bps);
         const double bw_weight = 0.20;
         factors.push_back({"write_bandwidth", bw_good * bw_weight, bw_weight,
-                           PlanConstraintKind::SOFT, static_cast<PlanFactorOrigin>(c.provenance),
-                           "write throughput"});
+                           PlanConstraintKind::SOFT, observed(c.write_bps, c.provenance),
+                           std::isnan(c.write_bps) ? "write throughput unknown" : "write throughput"});
         const double cost_good = (c.cost_class.empty()) ? 0.5 : cost_class_score(c.cost_class);
         const double cost_weight = 0.15;
         factors.push_back({"cost", cost_good * cost_weight, cost_weight,
@@ -174,13 +184,15 @@ StoragePlan plan(const PlanRequest& req) {
     // Replica targets: choose up to required distinct failure domains.
     if (any_viable && req.required_replicas > 1) {
         std::set<std::string> domains;
-        for (const auto& c : req.candidates) {
-            if (c.health != Health::HEALTHY && c.health != Health::DEGRADED) continue;
-            if (domains.insert(c.failure_domain).second) {
+        for (const auto& pc : plan.ranked) {   // best first; only backends that can hold a copy.
+            if (!pc.viable) break;
+            const auto c = std::find_if(req.candidates.begin(), req.candidates.end(),
+                [&](const TierCandidate& t) { return t.backend == pc.backend; });
+            if (domains.insert(c->failure_domain).second) {
                 ReplicaPlan rp;
-                rp.backend = c.backend;
-                rp.tier = c.tier;
-                rp.failure_domain = c.failure_domain;
+                rp.backend = c->backend;
+                rp.tier = c->tier;
+                rp.failure_domain = c->failure_domain;
                 plan.replica_targets.push_back(std::move(rp));
             }
             if (plan.replica_targets.size() >= req.required_replicas) break;

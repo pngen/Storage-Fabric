@@ -230,17 +230,12 @@ against a CPU reference.
 ## Persistence and recovery
 
 The runtime exposes a versioned binary metadata snapshot with a header, a
-semantic SHA-256 digest, and a CRC-32, plus `save()`/`recover()`.
-*Important:* the current snapshot does **not** round-trip its own metadata blob —
-`deserialize_snapshot` rejects the bytes produced by `serialize_snapshot`
-with `TrailingGarbage` / "metadata size mismatch", because the semantic digest
-is written with a length prefix while the parser expects a fixed 32 bytes. This
-is a real defect in this snapshot, not a data-loss event: the object bytes
-remain on the local backend, and the intended recovery semantics (a fresh
-coordinator epoch, downgraded `REVALIDATION_REQUIRED` backend freshness,
-`participant_restarts + 1`) are gated behind a successful recover. The
-`12_persistence_recovery` example demonstrates the serialize/deserialize and
-save/recover path and reports the exact failure.
+semantic SHA-256 digest, and a CRC-32, plus `save()`/`recover()`. `recover()`
+restores a saved state into a runtime that holds no objects yet. It starts a
+fresh coordinator epoch, marks backend and placement observations
+`REVALIDATION_REQUIRED` until their bytes are read again, and matches backends
+by name. The `12_persistence_recovery` example saves, recovers and reads an
+object back.
 
 ## CLI
 
@@ -272,8 +267,7 @@ relevant.
   stale copy.
 - `10_restore_priority` – restore priority as a first-class object property.
 - `11_backend_health` – live backend health and degraded/unavailable handling.
-- `12_persistence_recovery` – persistence/save/recover and the metadata
-  round-trip defect.
+- `12_persistence_recovery` – persistence, save, recover and reading back.
 - `13_stale_authority` – authority triple ordering and epoch fencing.
 - `14_multiprocess_storage` – in-process coordinator+worker over framed TCP.
 - `15_cuda_staging` – guarded RTX 5090 CUDA staging proof (or skip labels).
@@ -325,13 +319,6 @@ Limitations are stated once, precisely:
 - **Unknown device/backend facts remain UNKNOWN** — the runtime never asserts a
   physical device type, throughput, or health without a measurement or a
   detection, and it labels synthetic observations as SYNTHETIC.
-- **Discovered engine defects in this snapshot**: (a) the metadata snapshot
-  does not round-trip (`TrailingGarbage` / "metadata size mismatch", see the
-  persistence section); (b) `TcpChannel::recv_frame` decodes only the 16-byte
-  header and so fails with `Truncated` for any frame that carries a non-empty
-  payload, so the multiprocess example reads the full frame itself via
-  `decode_frame` on the combined header+payload buffer. These are surfaced in
-  the examples rather than hidden.
 
 ## Contact
 

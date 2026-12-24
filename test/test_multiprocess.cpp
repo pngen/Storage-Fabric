@@ -127,8 +127,7 @@ int main() {
     const std::filesystem::path meta = root / "meta.sfb";
     const Status save1 = sf.save(meta);
     std::printf("  coordinator save rpc -> ok=%d\n", save1.ok() ? 1 : 0);
-    // (Note: the library's save/recover framing is currently incompatible, see
-    // test_persistence. Recovery is revisited below and reported honestly.)
+    CHECK_STATUS(save1);
 
     // ---- 4. begin an in-flight transfer (dispatch) ----
     AuthorityEnvelope D = B;
@@ -199,25 +198,16 @@ int main() {
     CHECK_OK(sf.verify(placeA2.value().id));
     std::printf("  PASS fresh placement created + verified after restart\n");
 
-    // ---- 9. persistence recovery: honest report ----
-    // The library's save/recover framing is incompatible (see test_persistence),
-    // so a runtime recover() of a save()-produced file currently fails. This is
-    // reported rather than asserted as success.
-    const Status save2 = sf.save(meta);
+    // ---- 9. persistence recovery ----
+    CHECK_STATUS(sf.save(meta));
     StorageFabric sf2;
-    const Status rec = sf2.recover(meta);
-    if (save2.ok() && rec.ok()) {
-        auto post = sf2.read(objA_id);
-        if (post.ok()) {
-            std::printf("  PASS post-recovery read succeeds\n");
-        } else {
-            std::printf("  NOTE post-recovery read could not be served (recover framing gap)\n");
-        }
-    } else {
-        std::printf("  NOTE coordinator restart + recover() blocked by the library's "
-                    "save/recover framing incompatibility (code=%s)\n",
-                    rec.failed() ? status_name(rec.code()) : "n/a");
-    }
+    CHECK_OK(sf2.register_local_backend("coord-local", root, StorageClass::LOCAL_FILESYSTEM));
+    CHECK_STATUS(sf2.recover(meta));
+    auto post = sf2.read(objA_id);
+    CHECK_OK(post);
+    CHECK(bytes_eq(post.value(), content));
+    CHECK(sf2.authority().is_strictly_newer_than(sf.authority()));
+    std::printf("  PASS post-recovery read succeeds under a newer epoch\n");
 
     std::filesystem::remove_all(root, ec);
     std::printf("test_multiprocess: ALL PASS\n");

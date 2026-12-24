@@ -16,6 +16,7 @@
 #include <cstring>
 #include <charconv>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -47,7 +48,7 @@ bool parse_u64(const std::string& s, std::uint64_t& out) {
 
 bool parse_u32(const std::string& s, std::uint32_t& out) {
     std::uint64_t v = 0;
-    if (!parse_u64(s, v)) return false;
+    if (!parse_u64(s, v) || v > 0xFFFFFFFFull) return false;
     out = static_cast<std::uint32_t>(v);
     return true;
 }
@@ -222,12 +223,10 @@ int demo_roundtrip(StorageFabric& sf, StorageBackendId backend, const std::strin
     } else {
         std::printf("  verify: FAILED code=%s err=%s\n", status_name(vr.error_code()), vr.error_message().c_str());
     }
-    return 0;
+    return match && vr.ok() && vr.value().ok ? 0 : 1;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: storage-fabric <subcommand> [args]\n"
                     "  discover\n"
@@ -385,7 +384,8 @@ int main(int argc, char** argv) {
         PublishOptions opts; opts.authority = auth; opts.dedupe = false;
         auto rep = sf.move(place.value(), b2.value(), opts);
         if (rep.failed()) { std::printf("move failed: %s\n", rep.error_message().c_str()); return 1; }
-        std::printf("== source placement (now STALE) ==\n"); print_placement(place.value(), sf);
+        std::printf("== source placement (now STALE) ==\n");
+        for (const auto& p : sf.placements()) if (p.id == place.value().id) print_placement(p, sf);
         std::printf("== moved placement (backend %s) ==\n", backend_label(sf, b2.value()).c_str());
         print_placement(rep.value(), sf);
         std::printf("== placement explanation ==\n  %s\n", sf.explain_placement(obj_res.value().id).c_str());
@@ -622,6 +622,7 @@ int main(int argc, char** argv) {
         auto bid = register_local(sf, "cli-local", "bench");
         if (bid.failed()) { std::printf("register failed: %s\n", bid.error_message().c_str()); return 1; }
         Bytes content = build_content(size, "benchmark");
+        PublishOptions each; each.dedupe = false;   // every object is written, not shared.
         const auto start = std::chrono::high_resolution_clock::now();
         for (std::uint64_t i = 0; i < count; ++i) {
             auto obj_res = sf.define_object(ObjectKind::GENERIC_AI_STATE, size,
@@ -629,7 +630,7 @@ int main(int argc, char** argv) {
                                             DurabilityRequirement{}, RestorePriority::NORMAL);
             if (obj_res.failed()) { std::printf("define failed at %llu: %s\n", (unsigned long long)i, obj_res.error_message().c_str()); return 1; }
             auto place = sf.publish_to(obj_res.value(), ByteSpan(content.data(), content.size()),
-                                       bid.value(), PublishOptions{});
+                                       bid.value(), each);
             if (place.failed()) { std::printf("publish failed at %llu: %s\n", (unsigned long long)i, place.error_message().c_str()); return 1; }
             auto rd = sf.read(obj_res.value().id);
             if (rd.failed()) { std::printf("read failed at %llu: %s\n", (unsigned long long)i, rd.error_message().c_str()); return 1; }
@@ -652,4 +653,15 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "unknown subcommand: %s\n", cmd.c_str());
     return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {   // for example a size this machine cannot hold.
+        std::fprintf(stderr, "storage-fabric: %s\n", e.what());
+        return 1;
+    }
 }

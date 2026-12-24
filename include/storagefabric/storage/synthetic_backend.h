@@ -56,7 +56,7 @@ public:
     // Mutation of the profile at runtime (used by synthetic scenarios).
     void set_health(Health h, bool degraded, bool unavailable);
     void set_freshness(Freshness f);
-    void advance_generation() { profile_.generation = profile_.generation.next(); }
+    void advance_generation();
 
     const SyntheticProfile& profile() const noexcept { return profile_; }
 

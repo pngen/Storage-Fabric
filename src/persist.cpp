@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace storagefabric {
@@ -79,23 +80,20 @@ bool enc_object(ByteWriter& w, const ObjectDescriptor& o) {
 bool dec_object(ByteReader& r, ObjectDescriptor& o) {
     if (!dec_g(r, o.id)) return false;
     if (!dec_g(r, o.generation)) return false;
-    std::uint8_t kind; if (!r.read_u8(kind)) return false;
-    if (kind > 11) return false; o.kind = static_cast<ObjectKind>(kind);
+    if (!dec_enum<ObjectKind, 11>(r, o.kind)) return false;
     if (!r.read_u64(o.logical_size)) return false;
     if (!dec_digest(r, o.digest)) return false;
     if (!dec_g(r, o.owner)) return false;
-    std::uint8_t porigin; if (!r.read_u8(porigin)) return false;
-    o.provenance.origin = static_cast<AuthorityOrigin>(porigin);
+    if (!dec_enum<AuthorityOrigin, 5>(r, o.provenance.origin)) return false;
     if (!dec_g(r, o.provenance.worker) || !dec_g(r, o.provenance.boot) ||
         !dec_g(r, o.provenance.authority_generation) || !dec_str(r, o.provenance.creator)) return false;
     if (!r.read_u32(o.durability.min_replicas)) return false;
-    std::uint8_t rprio, locpref, retention;
-    if (!r.read_u8(rprio)) return false; o.restore_priority = static_cast<RestorePriority>(rprio);
-    if (!r.read_u8(locpref)) return false; o.locality.preferred = static_cast<StorageClass>(locpref);
+    if (!dec_enum<RestorePriority, 4>(r, o.restore_priority)) return false;
+    if (!dec_enum<StorageClass, 7>(r, o.locality.preferred)) return false;
     if (!dec_str(r, o.locality.node_hint)) return false;
-    if (!r.read_u8(retention)) return false; o.retention = static_cast<RetentionPolicy>(retention);
+    if (!dec_enum<RetentionPolicy, 5>(r, o.retention)) return false;
     if (!dec_g(r, o.policy_generation)) return false;
-    std::uint32_t ndeps; if (!r.read_u32(ndeps) || ndeps > kMetaMaxRecords) return false;
+    std::uint32_t ndeps; if (!r.read_u32(ndeps) || ndeps > r.remaining() / 8) return false;
     o.dependencies.resize(ndeps);
     for (auto& dep : o.dependencies) { if (!dec_g(r, dep)) return false; }
     std::uint32_t ncompat; if (!r.read_u32(ncompat) || ncompat > kMetaMaxRecords) return false;
@@ -125,7 +123,7 @@ bool dec_manifest(ByteReader& r, Manifest& m) {
         !dec_g(r, m.object_generation)) return false;
     if (!r.read_u64(m.total_logical_length)) return false;
     if (!dec_digest(r, m.manifest_digest)) return false;
-    std::uint32_t nchunks; if (!r.read_u32(nchunks) || nchunks > kMetaMaxRecords) return false;
+    std::uint32_t nchunks; if (!r.read_u32(nchunks) || nchunks > r.remaining() / 85) return false;
     m.chunks.reserve(nchunks);
     for (std::uint32_t i = 0; i < nchunks; ++i) {
         ChunkDescriptor c;
@@ -155,11 +153,10 @@ bool dec_placement(ByteReader& r, PlacementRecord& p) {
         !dec_g(r, p.tier) || !dec_g(r, p.volume) || !dec_str(r, p.key) || !dec_g(r, p.manifest)) return false;
     if (!r.read_u64(p.logical_size) || !r.read_u64(p.physical_size)) return false;
     if (!dec_digest(r, p.digest) || !r.read_u32(p.durability_replicas) || !dec_str(r, p.locality)) return false;
-    std::uint8_t lc, fr, prov;
-    if (!r.read_u8(lc)) return false; p.lifecycle = static_cast<PlacementLifecycle>(lc);
-    if (!r.read_u8(fr)) return false; p.freshness = static_cast<Freshness>(fr);
+    if (!dec_enum<PlacementLifecycle, 10>(r, p.lifecycle)) return false;
+    if (!dec_enum<Freshness, 3>(r, p.freshness)) return false;
     if (!dec_g(r, p.authority_generation)) return false;
-    if (!r.read_u8(prov)) return false; p.provenance = static_cast<AuthorityOrigin>(prov);
+    if (!dec_enum<AuthorityOrigin, 5>(r, p.provenance)) return false;
     if (!dec_g(r, p.writer_worker) || !dec_g(r, p.writer_boot)) return false;
     if (!dec_g(r, p.placement_generation)) return false;
     if (!dec_i64(r, p.created_at_ms) || !dec_i64(r, p.available_at_ms)) return false;
@@ -186,7 +183,7 @@ bool dec_replica_set(ByteReader& r, ReplicaSet& rs) {
     if (!r.read_u32(rs.required) || !r.read_u32(rs.actual) || !r.read_u32(rs.distinct_failure_domains) ||
         !r.read_u32(rs.authoritative_replicas)) return false;
     if (!dec_enum<ReplicaState, 5>(r, rs.state) || !dec_g(r, rs.authority_generation)) return false;
-    std::uint32_t n; if (!r.read_u32(n) || n > kMetaMaxRecords) return false;
+    std::uint32_t n; if (!r.read_u32(n) || n > r.remaining() / 62) return false;
     rs.replicas.reserve(n);
     for (std::uint32_t i = 0; i < n; ++i) {
         ReplicaInfo rp;
@@ -267,8 +264,9 @@ bool dec_accounting(ByteReader& r, AccountingTotals& a) {
 }  // namespace
 
 ContentDigest semantic_digest_of(ByteSpan serialized) {
-    if (serialized.size() < 5) return ContentDigest();
-    return ContentDigest::of(serialized.subspan(5));
+    constexpr std::size_t header = 4 + 1 + 4 + 4 + 32;   // magic, version, length, crc, digest.
+    if (serialized.size() < header) return ContentDigest();
+    return ContentDigest::of(serialized.subspan(header));
 }
 
 PersistResult serialize_snapshot(const MetadataSnapshot& snap, Bytes& out) {
@@ -296,6 +294,10 @@ PersistResult serialize_snapshot(const MetadataSnapshot& snap, Bytes& out) {
     }
 
     Bytes pl = payload.take();
+    if (pl.size() > std::numeric_limits<std::uint32_t>::max()) {
+        res.code = StatusCode::Overflow; res.detail = "metadata payload too large";
+        return res;
+    }
     const ContentDigest sem = ContentDigest::of(ByteSpan(pl.data(), pl.size()));
     const std::uint32_t crc = crc32(ByteSpan(pl.data(), pl.size()));
 
@@ -326,7 +328,7 @@ PersistResult deserialize_snapshot(ByteSpan data, MetadataSnapshot& snap) {
     }
     if (magic != kMetaMagic) { res.code = StatusCode::Malformed; res.detail = "bad metadata magic"; return res; }
     if (ver != kMetaVersion) { res.code = StatusCode::Malformed; res.detail = "unsupported metadata version"; return res; }
-    if (payload_len > kMetaMaxRecords * 1024) { res.code = StatusCode::Overflow; res.detail = "metadata payload too large"; return res; }
+    if (static_cast<std::uint64_t>(payload_len) > static_cast<std::uint64_t>(kMetaMaxRecords) * 1024) { res.code = StatusCode::Overflow; res.detail = "metadata payload too large"; return res; }
     if (r.remaining() != static_cast<std::size_t>(payload_len) + 32) {
         res.code = StatusCode::TrailingGarbage; res.detail = "metadata size mismatch"; return res;
     }
@@ -370,6 +372,25 @@ PersistResult deserialize_snapshot(ByteSpan data, MetadataSnapshot& snap) {
         if (!placement_ids.insert(p.id.value()).second) { res.code=StatusCode::DuplicateIdentity; res.detail="duplicate placement id"; return res; }
         if (!replica_ids.insert(p.replica.value()).second) { res.code=StatusCode::DuplicateIdentity; res.detail="duplicate replica id"; return res; }
     }
+    std::unordered_set<std::uint64_t> replica_set_objects, backend_ids;
+    for (const auto& rs : snap.replica_sets) if (!replica_set_objects.insert(rs.object.value()).second) { res.code=StatusCode::DuplicateIdentity; res.detail="duplicate replica set"; return res; }
+    for (const auto& b : snap.backends) if (!backend_ids.insert(b.id.value()).second) { res.code=StatusCode::DuplicateIdentity; res.detail="duplicate backend id"; return res; }
+
+    // No part of the state may be of a later generation than its object.
+    std::unordered_map<std::uint64_t, ObjectGeneration> generations;
+    for (const auto& o : snap.objects) {
+        if (o.id.is_nil() || o.generation.is_nil()) { res.code=StatusCode::Malformed; res.detail="object without identity or generation"; return res; }
+        generations.emplace(o.id.value(), o.generation);
+    }
+    const auto regressed = [&](ObjectId object, ObjectGeneration generation) {
+        const auto it = generations.find(object.value());
+        return it != generations.end() && generation > it->second;
+    };
+    bool regression = false;
+    for (const auto& m : snap.manifests) regression = regression || regressed(m.object, m.object_generation);
+    for (const auto& p : snap.placements) regression = regression || regressed(p.object, p.object_generation);
+    for (const auto& rs : snap.replica_sets) regression = regression || regressed(rs.object, rs.current_generation);
+    if (regression) { res.code=StatusCode::StaleGeneration; res.detail="object generation regression"; return res; }
 
     res.ok = true;
     res.semantic_digest = stored_sem;

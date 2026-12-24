@@ -75,13 +75,13 @@ int main() {
     std::printf("== Integrity after on-disk corruption ==\n");
     auto v1 = sf.verify(p.id);
     if (v1.ok()) {
-        std::printf("  verify ok=%s code=%s size=%zu\n", "yes", status_name(v1.value().code), v1.value().size);
+        std::printf("  verify ok=%s code=%s size=%zu\n", v1.value().ok ? "yes" : "no", status_name(v1.value().code), v1.value().size);
     } else {
         std::printf("  verify ok=no code=%s (%s)\n", status_name(v1.error_code()), v1.error_message().c_str());
     }
     const auto raw = sf.read(obj.id);
-    std::printf("  read still returns bytes (reassembly is unchecked): len=%s\n",
-                raw.ok() ? std::to_string(raw.value().size()).c_str() : "n/a");
+    std::printf("  read refuses the damaged copy: ok=%s (%s)\n",
+                raw.ok() ? "yes" : "no", raw.ok() ? "unexpected" : raw.error_message().c_str());
     std::printf("  accounting.integrity_failures=%llu (detected by verify)\n",
                 (unsigned long long)sf.accounting().integrity_failures);
     std::printf("  %s\n", sf.explain_failure(obj.id).c_str());

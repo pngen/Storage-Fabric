@@ -59,8 +59,8 @@ public:
     std::uint64_t reclaimable(StorageBackendId backend) const;
     Result<BackendCapacity> snapshot(StorageBackendId backend) const;
 
-    std::uint64_t total_reserved() const noexcept { return total_reserved_; }
-    std::uint64_t total_committed() const noexcept { return total_committed_; }
+    std::uint64_t total_reserved() const { std::lock_guard<std::mutex> g(mutex_); return total_reserved_; }
+    std::uint64_t total_committed() const { std::lock_guard<std::mutex> g(mutex_); return total_committed_; }
 
 private:
     struct PerBackend {

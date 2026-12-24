@@ -41,7 +41,7 @@ int main() {
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) { std::printf("cudaGetDevice failed\n"); return 1; }
     cudaDeviceProp prop{};
-    cudaGetDeviceProperties(&prop, device);
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) { std::printf("cudaGetDeviceProperties failed\n"); return 1; }
     std::printf("  device %d: %s compute %d.%d\n", device, prop.name, prop.major, prop.minor);
 
     StorageFabric sf;
@@ -59,7 +59,7 @@ int main() {
     auto bid = sf.register_local_backend("cuda-local", root, StorageClass::LOCAL_FILESYSTEM);
     if (bid.failed()) { std::printf("register failed: %s\n", bid.error_message().c_str()); return 1; }
 
-    const std::size_t n = 1ULL * 1024 * 1024;   // 1 MiB
+    constexpr std::size_t n = 1ULL * 1024 * 1024;   // 1 MiB
     std::vector<std::uint8_t> host = make_deterministic(n, 7);
     DurabilityRequirement dur;
     dur.min_replicas = 1;
@@ -77,6 +77,7 @@ int main() {
     if (restored.failed()) { std::printf("read failed\n"); return 1; }
     const bool persisted_ok = restored.value().size() == n &&
                               std::memcmp(restored.value().data(), host.data(), n) == 0;
+    if (!persisted_ok) { std::printf("EX15_FAILED: the stored object did not come back\n"); return 1; }
     std::printf("  object %s persisted on local backend and restored: match=%s\n",
                 obj.id.str().c_str(), persisted_ok ? "yes" : "no");
 
@@ -87,7 +88,8 @@ int main() {
     e = cudaMalloc(reinterpret_cast<void**>(&d_out), n);
     if (e != cudaSuccess) { std::printf("cudaMalloc d_out failed\n"); cudaFree(d_in); cudaDeviceReset(); return 1; }
 
-    e = cudaMemcpy(d_in, host.data(), n, cudaMemcpyHostToDevice);
+    // The device gets the bytes that came back from storage.
+    e = cudaMemcpy(d_in, restored.value().data(), n, cudaMemcpyHostToDevice);
     if (e != cudaSuccess) { std::printf("cudaMemcpy H2D failed\n"); cudaFree(d_in); cudaFree(d_out); cudaDeviceReset(); return 1; }
 
     const unsigned int addv = 29;
@@ -95,7 +97,8 @@ int main() {
     const int threads = 256;
     const int blocks = static_cast<int>((n + (threads - 1)) / threads);
     sf_transform_kernel<<<blocks, threads>>>(d_in, d_out, static_cast<unsigned long long>(n), addv, xorv);
-    e = cudaDeviceSynchronize();
+    e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { std::printf("kernel sync failed: %s\n", cudaGetErrorString(e)); cudaFree(d_in); cudaFree(d_out); cudaDeviceReset(); return 1; }
 
     std::vector<std::uint8_t> host_out(n);
@@ -117,6 +120,7 @@ int main() {
     e = cudaDeviceReset();
     std::printf("  cudaDisable: device reset %s\n", e == cudaSuccess ? "ok" : "failed");
     std::filesystem::remove_all(root, ec);
+    if (!persisted_ok || !kernel_ok || e != cudaSuccess) { std::printf("EX15_FAILED\n"); return 1; }
     std::printf("EX15_OK\n");
     return 0;
 #else
@@ -140,6 +144,7 @@ int main() {
     dur.min_replicas = 1;
     auto obj_res = sf.define_object(ObjectKind::TENSOR, host.size(),
                                     ByteSpan(host.data(), host.size()), auth, dur);
+    if (obj_res.failed()) { std::printf("define failed\n"); return 1; }
     PublishOptions opts;
     opts.authority = auth;
     opts.required_replicas = 1;
@@ -152,6 +157,7 @@ int main() {
     std::printf("DIRECT_STORAGE=UNKNOWN\n");
     std::printf("NOT GPUDirect Storage\n");
     std::filesystem::remove_all(root, ec);
+    if (!ok) { std::printf("EX15_FAILED\n"); return 1; }
     std::printf("EX15_OK\n");
     return 0;
 #endif

@@ -71,26 +71,21 @@ int main() {
     std::printf("  deserialize_snapshot: ok=%s code=%s detail=%s\n",
                 pr2.ok ? "yes" : "no", status_name(pr2.code), pr2.detail.c_str());
 
-    // 4) Try recovery in a fresh process incarnation.
+    // 4) Recovery in a fresh process incarnation: the backend is matched by name.
     StorageFabric sf2;
+    auto bid2 = sf2.register_local_backend("persist-local", root, StorageClass::LOCAL_FILESYSTEM);
     const Status rc = sf2.recover(meta);
     std::printf("\n== Recovery in a fresh process incarnation ==\n");
-    std::printf("  recover: ok=%s code=%s (%s)\n",
-                rc.ok() ? "yes" : "no", status_name(rc.code()), rc.message().c_str());
-    std::printf("  confirmed limitation: the metadata blob produced by save() is rejected by "
-                "recover() with code=%s (%s). The semantic digest is written with a length prefix "
-                "but the parser expects a fixed 32 bytes, so every snapshot round-trip fails by 4 "
-                "bytes. This is a Storage Fabric persistence-format defect, not a data-loss event: "
-                "the object bytes remain on the local backend.\n",
-                status_name(rc.code()), rc.message().c_str());
+    std::printf("  recover: ok=%s code=%s\n", rc.ok() ? "yes" : "no", status_name(rc.code()));
     std::printf("  %s\n", sf2.explain_recovery().c_str());
+    std::printf("  authority: %s\n", sf2.authority().describe().c_str());
 
-    // 5) Even though metadata recovery fails, the physical objects remain readable by data layer.
-    std::printf("\n== Data layer survives; metadata layer is the blocker ==\n");
-    std::printf("  blob files still present on disk: %zu\n", blob_files);
-    std::printf("  the runtime that would apply recovery semantics (fresh authority, backend "
-                "freshness=REVALIDATION_REQUIRED, participant_restarts+1) is gated behind a "
-                "successful recover().\n");
+    // 5) The recovered runtime serves the object, and checks its digest.
+    const auto back = sf2.read(obj.id);
+    const bool match = back.ok() && back.value() == content;
+    std::printf("\n== Reading through the recovered runtime ==\n");
+    std::printf("  read after recovery: match=%s\n", match ? "yes" : "no");
+    if (!save.ok() || !pr.ok || !pr2.ok || bid2.failed() || rc.failed() || !match) { std::printf("EX12_FAILED\n"); return 1; }
 
     std::filesystem::remove_all(root, ec);
     std::printf("EX12_OK\n");

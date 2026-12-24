@@ -1,9 +1,11 @@
 #include "storagefabric/storage/local_backend.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstring>
 #include <fstream>
 #include <vector>
-#include <cstring>
-#include <atomic>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -17,6 +19,26 @@ namespace storagefabric {
 namespace {
 // Deterministic, process-wide counter for temp file name uniqueness.
 std::atomic<std::uint64_t> g_temp_counter{0};
+
+std::uint64_t process_id() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+// Names Windows gives to devices, with any extension: writing to one succeeds
+// and stores nothing.
+bool is_device_name(std::string_view component) {
+    std::string stem(component.substr(0, component.find('.')));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    std::transform(stem.begin(), stem.end(), stem.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
+    return stem.size() == 4 && (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0) &&
+           stem[3] >= '1' && stem[3] <= '9';
+}
 
 // Flushes the file to durable storage where the platform allows it.
 Status flush_file_to_disk(const std::filesystem::path& p) {
@@ -92,6 +114,16 @@ Status validate_governed_key(std::string_view key) noexcept {
             return Status(StatusCode::PathUnsafe, "unsafe key component");
         }
         if (comp.size() > 128) return Status(StatusCode::InvalidArgument, "key component too long");
+        // One key, one file, on every platform: no streams or wildcards, and no
+        // spelling the file system would silently change.
+        for (const char ch : comp) {
+            if (static_cast<unsigned char>(ch) < 0x20 || std::strchr(":*?\"<>|", ch) != nullptr) {
+                return Status(StatusCode::PathUnsafe, "key contains a reserved character");
+            }
+        }
+        if (comp.back() == '.' || comp.back() == ' ' || is_device_name(comp)) {
+            return Status(StatusCode::PathUnsafe, "key uses a reserved name");
+        }
         if (slash == std::string_view::npos) break;
         start = slash + 1;
     }
@@ -122,8 +154,6 @@ Result<std::filesystem::path> LocalBackend::resolve_key(const std::string& key) 
     if (parent_str.compare(0, root_prefix.size(), root_prefix) != 0) {
         return Status(StatusCode::PathUnsafe, "key escapes backend root");
     }
-    std::error_code ec3;
-    std::filesystem::create_directories(target.parent_path(), ec3);
     return target;
 }
 
@@ -150,8 +180,12 @@ Result<std::uint64_t> LocalBackend::put(ByteSpan data, const std::string& key) {
     if (target_res.failed()) return Status(target_res.error_code(), target_res.error_message());
     const std::filesystem::path target = target_res.value();
 
+    std::error_code dirs;
+    std::filesystem::create_directories(target.parent_path(), dirs);
+
     const std::filesystem::path temp =
-        target.parent_path() / ("." + target.filename().string() + ".tmp." + std::to_string(g_temp_counter.fetch_add(1)));
+        target.parent_path() / ("." + target.filename().string() + ".tmp." + std::to_string(process_id()) + "-" +
+                                std::to_string(g_temp_counter.fetch_add(1)));
 
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
@@ -222,6 +256,9 @@ Result<std::vector<std::string>> LocalBackend::enumerate() const {
     const std::filesystem::path dir = root_ / "objects";
     for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
         if (entry.is_regular_file(ec)) {
+            // The temporary file of an interrupted put is not a stored object.
+            const std::string name = entry.path().filename().string();
+            if (name.front() == '.' && name.find(".tmp.") != std::string::npos) continue;
             std::filesystem::path rel = std::filesystem::relative(entry.path(), dir, ec);
 #ifdef _WIN32
             std::string s = rel.generic_string();

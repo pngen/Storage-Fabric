@@ -51,9 +51,9 @@ public:
     StorageFabric() = default;
 
     // ---- authority ----
-    void set_authority(AuthorityEnvelope a) { authority_ = std::move(a); }
-    const AuthorityEnvelope& authority() const noexcept { return authority_; }
-    void new_coordinator_epoch() { authority_.epoch = authority_.epoch.next(); }
+    void set_authority(AuthorityEnvelope a) { std::lock_guard<std::mutex> g(mutex_); authority_ = std::move(a); }
+    AuthorityEnvelope authority() const { std::lock_guard<std::mutex> g(mutex_); return authority_; }
+    void new_coordinator_epoch() { std::lock_guard<std::mutex> g(mutex_); authority_.epoch = authority_.epoch.next(); }
 
     // ---- tier + backend registration ----
     Result<StorageBackendId> register_local_backend(const std::string& name,
@@ -96,6 +96,9 @@ public:
 
     // ---- persistence ----
     Status save(const std::filesystem::path& path);
+    // Restores a saved state into a runtime that holds no objects yet. Backends
+    // are matched by name; one that is registered later under the name of a
+    // recovered backend takes over its identity.
     Status recover(const std::filesystem::path& path);
 
     // ---- explanation API ----
@@ -109,12 +112,12 @@ public:
     std::string explain_backend(StorageBackendId backend) const;
 
     // ---- observability ----
-    AccountingTotals accounting() const { return accounting_; }
+    AccountingTotals accounting() const;
     std::vector<ObjectDescriptor> objects() const;
     std::vector<PlacementRecord> placements() const;
     std::vector<ReplicaSet> replica_sets() const;
-    std::size_t object_count() const { return catalog_.size(); }
-    std::size_t placement_count() const { return placements_.size(); }
+    std::size_t object_count() const { std::lock_guard<std::mutex> g(mutex_); return catalog_.size(); }
+    std::size_t placement_count() const { std::lock_guard<std::mutex> g(mutex_); return placements_.size(); }
 
     StorageBackend* backend(StorageBackendId id) const;
     const StorageTier* tier(StorageTierId id) const;
@@ -143,6 +146,14 @@ private:
     Result<Reservation> reserve_for(const ObjectDescriptor& obj, StorageBackendId backend,
                                     const PublishOptions& opts);
 
+    // These require mutex_ to be held.
+    EvictionDecision eviction_decision_locked(PlacementId placement) const;
+    void release_blob_locked(BlobId blob, std::vector<BlobId>& reclaimed);
+    void note_read_locked(PlacementId placement, StatusCode outcome) const;
+    void adopt_recovered_backend_locked(const std::string& name, StorageBackendId& backend, StorageTierId& tier);
+    void recount_locked();
+    const PlacementRecord* authoritative_locked(ObjectId object) const;
+
     mutable std::mutex mutex_;
     AuthorityEnvelope authority_;
     PolicyGeneration policy_generation_;
@@ -150,8 +161,9 @@ private:
     std::unordered_map<StorageBackendId, std::shared_ptr<StorageBackend>> backends_;
     std::unordered_map<StorageTierId, StorageTier> tiers_;
     std::unordered_map<StorageBackendId, BackendDescriptor> backend_descriptors_;
-    std::unordered_map<ObjectId, CatalogEntry> catalog_;
-    std::unordered_map<PlacementId, PlacementRecord> placements_;
+    // Mutable: a read or verification that finds a copy damaged withdraws it.
+    mutable std::unordered_map<ObjectId, CatalogEntry> catalog_;
+    mutable std::unordered_map<PlacementId, PlacementRecord> placements_;
     std::unordered_map<ManifestId, Manifest> manifests_;
     std::unordered_map<StorageBackendId, BackendCapacity> capacity_probe_;
 
@@ -159,7 +171,7 @@ private:
     mutable AccountingTotals accounting_;
 
     // Content-addressed blob store (dedup + refcount).
-    std::unordered_map<ContentDigest, BlobId> blob_by_digest_;
+    mutable std::unordered_map<ContentDigest, BlobId> blob_by_digest_;
     std::unordered_map<BlobId, ContentDigest> blob_digest_;
     std::unordered_map<BlobId, std::uint64_t> blob_refs_;
     std::unordered_map<BlobId, std::uint64_t> blob_sizes_;

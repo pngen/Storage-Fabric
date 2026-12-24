@@ -40,7 +40,7 @@ int main() {
     PublishOptions opts;
     opts.authority = auth;
     opts.required_replicas = 1;
-    auto p1 = sf.publish(obj, ByteSpan(content.data(), content.size()), opts);
+    auto p1 = sf.publish_to(obj, ByteSpan(content.data(), content.size()), backendA, opts);
     if (p1.failed()) { std::printf("publish failed: %s\n", p1.error_message().c_str()); return 1; }
     const PlacementRecord sole = p1.value();
 

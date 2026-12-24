@@ -266,8 +266,6 @@ int main() {
     }
     std::printf("  duplicate ID rejection PASS\n");
 
-    std::printf("  note: object-descriptor round-trip and generation-regression are library gaps\n");
-
     std::printf("test_persistence: ALL PASS\n");
     return 0;
 }

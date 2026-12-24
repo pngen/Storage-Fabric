@@ -32,7 +32,8 @@ Result<Reservation> ReservationLedger::reserve(StorageBackendId backend, std::ui
         (b.capacity.free_bytes + overcommit_allowance_ > occupancy)
             ? (b.capacity.free_bytes + overcommit_allowance_ - occupancy)
             : 0;
-    if (bytes > headroom) {
+    // Capacity nobody could determine cannot be proven insufficient.
+    if (!b.capacity.unknown && bytes > headroom) {
         return Result<Reservation>::failure(StatusCode::InsufficientCapacity,
                                             "reservation would overcommit capacity");
     }

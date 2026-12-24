@@ -2,6 +2,7 @@
 
 # The targets file is included by configure_package_config_file.
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 
 if(NOT TARGET StorageFabric::storagefabric)
     include("${CMAKE_CURRENT_LIST_DIR}/StorageFabricTargets.cmake")

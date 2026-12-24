@@ -9,7 +9,6 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
 
 using sock_t = SOCKET;
 constexpr sock_t kInvalidSocket = INVALID_SOCKET;
@@ -20,6 +19,7 @@ constexpr sock_t kInvalidSocket = INVALID_SOCKET;
 #include <netdb.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <cerrno>
 using sock_t = int;
 constexpr sock_t kInvalidSocket = -1;
 #endif
@@ -41,14 +41,6 @@ bool ensure_net_initialized() { return true; }
 }  // namespace netdetail
 
 namespace {
-bool would_block(int res) {
-#ifdef _WIN32
-    return res == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK;
-#else
-    return res < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
-#endif
-}
-
 Status last_socket_error(std::string_view op) {
 #ifdef _WIN32
     const int err = WSAGetLastError();
@@ -58,18 +50,33 @@ Status last_socket_error(std::string_view op) {
 #endif
 }
 
-void set_linger_zero(sock_t fd) {
+void close_socket(sock_t s) {
 #ifdef _WIN32
-    linger l{};
-    l.l_onoff = 1;
-    l.l_linger = 0;
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&l), sizeof(l));
+    closesocket(s);
 #else
-    linger l{};
-    l.l_onoff = 1;
-    l.l_linger = 0;
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+    ::close(s);
 #endif
+}
+
+// The error of the failed call, taken before closing the socket replaces it.
+Status fail_and_close(sock_t s, std::string_view op) {
+    const Status why = last_socket_error(op);
+    close_socket(s);
+    return why;
+}
+
+// Resolves an IPv4 host. A name that means nothing is an error: the zero
+// address would connect to this machine, or listen on every interface.
+bool resolve(const std::string& host, in_addr& out) {
+    if (inet_pton(AF_INET, host.c_str(), &out) == 1) return true;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (host.empty() || getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || res == nullptr) return false;
+    std::memcpy(&out, &reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr, sizeof(out));
+    freeaddrinfo(res);
+    return true;
 }
 }  // namespace
 
@@ -100,52 +107,21 @@ Status TcpChannel::connect(const std::string& host, std::uint16_t port) {
     if (!netdetail::ensure_net_initialized()) {
         return Status(StatusCode::KernelError, "Winsock init failed");
     }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (!resolve(host, addr.sin_addr)) return Status(StatusCode::InvalidArgument, "cannot resolve host '" + host + "'");
+    const sock_t s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == kInvalidSocket) return last_socket_error("socket");
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return fail_and_close(s, "connect");
+    close();
 #ifdef _WIN32
-    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return last_socket_error("socket");
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-        struct addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        struct addrinfo* res = nullptr;
-        if (getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
-            std::memcpy(&addr.sin_addr, &reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr, 4);
-            freeaddrinfo(res);
-        }
-    }
-    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        closesocket(s);
-        return last_socket_error("connect");
-    }
     fd_ = static_cast<std::uintptr_t>(s);
-    open_ = true;
-    return Status::ok_status();
 #else
-    int s = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return last_socket_error("socket");
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-        struct addrinfo hints{};
-        hints.ai_family = AF_INET;
-        struct addrinfo* res = nullptr;
-        if (getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
-            std::memcpy(&addr.sin_addr, &reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr, 4);
-            freeaddrinfo(res);
-        }
-    }
-    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ::close(s);
-        return last_socket_error("connect");
-    }
     fd_ = s;
+#endif
     open_ = true;
     return Status::ok_status();
-#endif
 }
 
 Status TcpChannel::send(ByteSpan data) {
@@ -244,7 +220,6 @@ void TcpChannel::close() noexcept {
 #ifdef _WIN32
     if (fd_ != 0) {
         SOCKET s = static_cast<SOCKET>(fd_);
-        set_linger_zero(s);
         shutdown(s, SD_BOTH);
         closesocket(s);
         fd_ = 0;
@@ -252,7 +227,6 @@ void TcpChannel::close() noexcept {
     }
 #else
     if (fd_ >= 0) {
-        set_linger_zero(fd_);
         shutdown(fd_, SHUT_RDWR);
         ::close(fd_);
         fd_ = -1;
@@ -285,37 +259,33 @@ Status TcpListener::listen(const std::string& host, std::uint16_t port) {
     if (!netdetail::ensure_net_initialized()) {
         return Status(StatusCode::KernelError, "Winsock init failed");
     }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (!resolve(host, addr.sin_addr)) return Status(StatusCode::InvalidArgument, "cannot resolve host '" + host + "'");
+    const sock_t s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == kInvalidSocket) return last_socket_error("socket");
+    const int on = 1;
 #ifdef _WIN32
-    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return last_socket_error("socket");
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
-    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        closesocket(s);
-        return last_socket_error("bind");
-    }
-    if (::listen(s, SOMAXCONN) == SOCKET_ERROR) {
-        closesocket(s);
-        return last_socket_error("listen");
-    }
-    fd_ = static_cast<std::uintptr_t>(s);
-    port_ = port;
-    return Status::ok_status();
+    // Without this another process could take over the port with SO_REUSEADDR.
+    const int option = SO_EXCLUSIVEADDRUSE;
 #else
-    int s = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return last_socket_error("socket");
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
-    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) { ::close(s); return last_socket_error("bind"); }
-    if (::listen(s, SOMAXCONN) < 0) { ::close(s); return last_socket_error("listen"); }
-    fd_ = s;
-    port_ = port;
-    return Status::ok_status();
+    const int option = SO_REUSEADDR;
 #endif
+    if (setsockopt(s, SOL_SOCKET, option, reinterpret_cast<const char*>(&on), sizeof(on)) != 0) return fail_and_close(s, "setsockopt");
+    if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return fail_and_close(s, "bind");
+    if (::listen(s, SOMAXCONN) != 0) return fail_and_close(s, "listen");
+    // Port 0 lets the system choose; port() then names the chosen one.
+    socklen_t len = sizeof(addr);
+    if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return fail_and_close(s, "getsockname");
+    close();
+#ifdef _WIN32
+    fd_ = static_cast<std::uintptr_t>(s);
+#else
+    fd_ = s;
+#endif
+    port_ = ntohs(addr.sin_port);
+    return Status::ok_status();
 }
 
 Result<TcpChannel> TcpListener::accept() {
@@ -348,7 +318,7 @@ void TcpListener::close() noexcept {
     }
 #else
     if (fd_ >= 0) {
-        close(fd_);
+        ::close(fd_);
         fd_ = -1;
     }
 #endif

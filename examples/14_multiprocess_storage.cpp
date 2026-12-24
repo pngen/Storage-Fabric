@@ -53,30 +53,6 @@ static const char* msg_kind(WireMessageKind k) noexcept {
     return "UNKNOWN";
 }
 
-// NOTE: the library's TcpChannel::recv_frame() decodes the 16-byte header alone, which
-// fails with Truncated for any frame that carries a non-empty payload. We read the full
-// frame (header + payload) ourselves and decode the combined buffer with decode_frame(),
-// which validates magic/version/CRC. This still uses only real Storage Fabric APIs.
-static Result<Frame> recv_frame_full(TcpChannel& ch) {
-    auto h = ch.recv_exact(kFrameHeaderSize);
-    if (h.failed()) return Result<Frame>::failure(h.error_code(), h.error_message());
-    ByteReader hr(ByteSpan(h.value().data(), h.value().size()));
-    std::uint32_t magic = 0, len = 0, crc = 0;
-    std::uint16_t ver = 0, kind = 0;
-    if (!hr.read_u32(magic) || !hr.read_u16(ver) || !hr.read_u16(kind) || !hr.read_u32(len) || !hr.read_u32(crc))
-        return Result<Frame>::failure(StatusCode::Malformed, "short header");
-    Bytes full;
-    full.reserve(kFrameHeaderSize + static_cast<std::size_t>(len));
-    full.insert(full.end(), h.value().begin(), h.value().end());
-    if (len > 0) {
-        auto payload = ch.recv_exact(len);
-        if (payload.failed()) return Result<Frame>::failure(payload.error_code(), payload.error_message());
-        full.insert(full.end(), payload.value().begin(), payload.value().end());
-    }
-    std::size_t consumed = 0;
-    return decode_frame(ByteSpan(full.data(), full.size()), consumed);
-}
-
 static Bytes encode_publish(const AuthorityEnvelope& a, ObjectKind kind, const Bytes& content) {
     ByteWriter w;
     w.put_bytes(encode_authority(a));
@@ -87,7 +63,6 @@ static Bytes encode_publish(const AuthorityEnvelope& a, ObjectKind kind, const B
 }
 
 int main() {
-    const std::uint16_t port = 48650;
     const std::string host = "127.0.0.1";
 
     StorageFabric sf;
@@ -105,12 +80,14 @@ int main() {
     auto bid = sf.register_local_backend("mp-local", root, StorageClass::LOCAL_FILESYSTEM);
     if (bid.failed()) { std::printf("register failed: %s\n", bid.error_message().c_str()); return 1; }
 
-    std::printf("== In-process coordinator + worker over framed TCP (127.0.0.1:%u) ==\n", port);
     TcpListener listener;
-    Status ls = listener.listen(host, port);
+    Status ls = listener.listen(host, 0);   // the system chooses a free port.
     if (ls.failed()) { std::printf("listener failed: %s\n", ls.to_string().c_str()); return 1; }
+    const std::uint16_t port = listener.port();
+    std::printf("== In-process coordinator + worker over framed TCP (127.0.0.1:%u) ==\n", port);
     std::printf("  coordinator listening on %s:%u\n", host.c_str(), listener.port());
 
+    bool fresh_accepted = false, stale_fenced = false;   // read after the join.
     // ---- worker thread: connects, sends a fresh publish then a stale publish ----
     std::thread worker([&]() {
         TcpChannel ch;
@@ -139,7 +116,7 @@ int main() {
         hello.kind = WireMessageKind::HELLO;
         hello.payload = encode_authority(freshAuth);
         if (!ch.send_frame(hello).ok()) { std::printf("  worker: hello send failed\n"); return; }
-        auto ack = recv_frame_full(ch);
+        auto ack = ch.recv_frame();
         std::printf("  worker: got hello ack kind=%s\n", ack.ok() ? msg_kind(ack.value().kind) : "ERROR");
 
         // First mutation: FRESH authority -> should be accepted.
@@ -147,8 +124,9 @@ int main() {
         pub1.kind = WireMessageKind::PUBLISH;
         pub1.payload = encode_publish(freshAuth, ObjectKind::CHECKPOINT, content);
         if (!ch.send_frame(pub1).ok()) { std::printf("  worker: fresh publish send failed\n"); return; }
-        auto resp1 = recv_frame_full(ch);
+        auto resp1 = ch.recv_frame();
         if (resp1.ok() && resp1.value().kind == WireMessageKind::COMMIT) {
+            fresh_accepted = true;
             std::printf("  worker: FRESH authority publish -> COMMIT (accepted)\n");
         } else {
             std::printf("  worker: FRESH authority publish -> %s (%s)\n",
@@ -161,12 +139,12 @@ int main() {
         pub2.kind = WireMessageKind::PUBLISH;
         pub2.payload = encode_publish(staleAuth, ObjectKind::CHECKPOINT, content);
         if (!ch.send_frame(pub2).ok()) { std::printf("  worker: stale publish send failed\n"); return; }
-        auto resp2 = recv_frame_full(ch);
+        auto resp2 = ch.recv_frame();
         if (resp2.ok() && resp2.value().kind == WireMessageKind::ERROR) {
             Frame err = resp2.value();
             ByteReader er(ByteSpan(err.payload.data(), err.payload.size()));
             std::uint32_t code = 0;
-            er.read_u32(code);
+            stale_fenced = er.read_u32(code) && code == static_cast<std::uint32_t>(StatusCode::StaleAuthority);
             std::printf("  worker: STALE authority publish -> ERROR (fenced) code=%s\n",
                         status_name(static_cast<StatusCode>(code)));
         } else {
@@ -186,7 +164,7 @@ int main() {
     if (conn.failed()) { std::printf("accept failed\n"); worker.join(); return 1; }
     TcpChannel ch = std::move(conn.value());
 
-    auto f0 = recv_frame_full(ch);
+    auto f0 = ch.recv_frame();
     std::printf("  coordinator: accepted connection, first frame=%s\n",
                 f0.ok() ? msg_kind(f0.value().kind) : "ERROR");
     if (f0.ok()) {
@@ -201,7 +179,7 @@ int main() {
     // Serve two PUBLISH requests.
     AuthorityEnvelope current = baseline;
     for (int round = 0; round < 2; ++round) {
-        auto fr = recv_frame_full(ch);
+        auto fr = ch.recv_frame();
         if (fr.failed()) { std::printf("  coordinator: recv failed: %s\n", fr.error_message().c_str()); break; }
         const Frame f = fr.value();
         if (f.kind == WireMessageKind::GOODBYE) break;
@@ -234,12 +212,12 @@ int main() {
         DurabilityRequirement dur;
         dur.min_replicas = 1;
         auto obj_res = sf.define_object(kind, size, contentSpan, incoming, dur);
-        if (obj_res.failed()) { std::printf("  coordinator: define failed: %s\n", obj_res.error_message().c_str()); }
+        if (obj_res.failed()) { std::printf("  coordinator: define failed: %s\n", obj_res.error_message().c_str()); break; }
         PublishOptions opts;
         opts.authority = incoming;
         opts.required_replicas = 1;
         auto pl = sf.publish(obj_res.value(), contentSpan, opts);
-        if (pl.failed()) { std::printf("  coordinator: publish failed: %s\n", pl.error_message().c_str()); }
+        if (pl.failed()) { std::printf("  coordinator: publish failed: %s\n", pl.error_message().c_str()); break; }
         auto rd = sf.read(obj_res.value().id);
         std::printf("  coordinator: ACCEPTED mutation from %s -> placement %s read_back=%zu\n",
                     incoming.describe().c_str(), pl.value().id.str().c_str(), rd.ok() ? rd.value().size() : 0);
@@ -261,10 +239,11 @@ int main() {
     std::printf("  current account: logical_objects=%llu active_placements=%llu\n",
                 (unsigned long long)sf.accounting().logical_objects,
                 (unsigned long long)sf.accounting().active_placements);
-    std::printf("  fencing condition enforced by coordinator on stale authority: %s\n",
-                current.is_strictly_newer_than(baseline) ? "yes" : "no");
+    std::printf("  fresh authority accepted: %s, stale authority fenced: %s\n",
+                fresh_accepted ? "yes" : "no", stale_fenced ? "yes" : "no");
 
     std::filesystem::remove_all(root, ec);
+    if (!fresh_accepted || !stale_fenced) { std::printf("EX14_FAILED\n"); return 1; }
     std::printf("EX14_OK\n");
     return 0;
 }

@@ -54,6 +54,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -81,45 +82,11 @@ std::string blob_str(ByteSpan b) {
     return std::string(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
-// Workaround for the library's TcpChannel::recv_frame, which decodes only the
-// 16-byte header and therefore rejects any payload-bearing frame ("truncated
-// payload"). This reader uses the public recv_exact() to pull the full header +
-// payload and validates it with the public decode_frame().
-Result<Frame> recv_frame_local(TcpChannel& ch) {
-    auto h = ch.recv_exact(kFrameHeaderSize);
-    if (h.failed()) return Result<Frame>::failure(h.error_code(), h.error_message());
-    ByteReader hr(ByteSpan(h.value().data(), h.value().size()));
-    std::uint32_t magic = 0, crc = 0, len = 0;
-    std::uint16_t ver = 0, kind = 0;
-    if (!hr.read_u32(magic) || !hr.read_u16(ver) || !hr.read_u16(kind) ||
-        !hr.read_u32(len) || !hr.read_u32(crc)) {
-        return Result<Frame>::failure(StatusCode::Truncated, "bad frame header");
-    }
-    if (magic != kFrameMagic) return Result<Frame>::failure(StatusCode::ProtocolError, "bad magic");
-    if (ver != kProtocolVersion) return Result<Frame>::failure(StatusCode::ProtocolError, "unsupported version");
-    if (len > kMaxFramePayload) return Result<Frame>::failure(StatusCode::Overflow, "oversized payload");
-    Bytes payload;
-    if (len > 0) {
-        auto p = ch.recv_exact(len);
-        if (p.failed()) return Result<Frame>::failure(p.error_code(), p.error_message());
-        payload = std::move(p.value());
-    }
-    Bytes full;
-    full.reserve(kFrameHeaderSize + payload.size());
-    full.insert(full.end(), h.value().begin(), h.value().end());
-    full.insert(full.end(), payload.begin(), payload.end());
-    std::size_t consumed = 0;
-    auto df = decode_frame(ByteSpan(full.data(), full.size()), consumed);
-    if (df.failed()) return Result<Frame>::failure(df.error_code(), df.error_message());
-    return df.value();
-}
-
-
 bool read_authority(ByteReader& r, AuthorityEnvelope& a) {
     std::uint64_t ep = 0, bo = 0, wo = 0, ge = 0;
     std::uint8_t ori = 0;
     if (!r.read_u64(ep) || !r.read_u64(bo) || !r.read_u64(wo) || !r.read_u64(ge) ||
-        !r.read_u8(ori)) {
+        !r.read_u8(ori) || ori > static_cast<std::uint8_t>(AuthorityOrigin::UNKNOWN)) {
         return false;
     }
     a.epoch = CoordinatorEpoch(ep);
@@ -151,8 +118,23 @@ struct Coordinator {
     std::vector<WorkerBootId> live_boots;
     std::atomic<std::uint64_t> dispatch_counter{1};
     std::filesystem::path metadata_path;
+    bool recovered{false};           // guarded by auth_mutex
     StorageBackendId default_backend;
     std::filesystem::path coord_root;
+
+    // True when `incoming` is the authority this coordinator gave to this very
+    // connection, and still the newest one. An epoch or a boot id that was never
+    // handed out proves nothing, however large it is.
+    bool may_mutate(const AuthorityEnvelope& incoming, WorkerBootId boot, std::uint64_t worker) const {
+        const AuthorityEnvelope cur = sf.authority();
+        if (incoming.boot == boot && incoming.worker == WorkerId(worker) && incoming.epoch == cur.epoch &&
+            incoming.is_strictly_newer_than(cur)) return true;
+        std::printf("coordinator: stale authority rejected "
+                    "(epoch=%s boot=%s gen=%s) current_epoch=%s\n",
+                    incoming.epoch.str().c_str(), incoming.boot.str().c_str(),
+                    incoming.generation.str().c_str(), cur.epoch.str().c_str());
+        return false;
+    }
 
     void reset_authority_baseline() {
         AuthorityEnvelope a;
@@ -182,7 +164,7 @@ struct Coordinator {
 
 // Handles one worker connection: handshake, then a request/response loop.
 void handle_connection(Coordinator& c, TcpChannel ch) {
-    auto hello = recv_frame_local(ch);
+    auto hello = ch.recv_frame();
     if (hello.failed()) {
         std::printf("coordinator: rejected connection (HELLO recv failed): code=%s msg=%s\n",
                     status_name(hello.error_code()), hello.error_message().c_str());
@@ -228,7 +210,7 @@ void handle_connection(Coordinator& c, TcpChannel ch) {
 
     bool closing = false;
     while (!closing) {
-        auto fr = recv_frame_local(ch);
+        auto fr = ch.recv_frame();
         if (fr.failed()) break;   // peer closed / truncated -> worker loss
         const Frame f = fr.value();
         ByteReader r(ByteSpan(f.payload.data(), f.payload.size()));
@@ -249,6 +231,10 @@ void handle_connection(Coordinator& c, TcpChannel ch) {
                 ByteSpan name;
                 if (!r.read_blob(name)) { reply_err(ch, f.kind, "REGISTER_BACKEND: missing name"); break; }
                 const std::string nm = blob_str(name);
+                // The name becomes one directory below the coordinator's root.
+                if (nm.find_first_of("/\\") != std::string::npos || validate_governed_key("wb-" + nm).failed()) {
+                    reply_err(ch, f.kind, "REGISTER_BACKEND: name cannot be used"); break;
+                }
                 const std::filesystem::path root = c.coord_root / ("wb-" + nm + "-" + boot.str());
                 auto bid = c.sf.register_local_backend(nm, root);
                 if (bid.failed()) { reply_err(ch, f.kind, bid.error_message()); break; }
@@ -273,15 +259,7 @@ void handle_connection(Coordinator& c, TcpChannel ch) {
                 // set_authority are done under the authority lock so a concurrent
                 // worker loss cannot interleave and corrupt the epoch.
                 std::lock_guard<std::mutex> lg(c.auth_mutex);
-                const AuthorityEnvelope cur = c.sf.authority();
-                if (!incoming.is_strictly_newer_than(cur)) {
-                    std::printf("coordinator: stale authority rejected "
-                                "(epoch=%s boot=%s gen=%s) current_epoch=%s\n",
-                                incoming.epoch.str().c_str(), incoming.boot.str().c_str(),
-                                incoming.generation.str().c_str(), cur.epoch.str().c_str());
-                    reply_err(ch, f.kind, "stale authority");
-                    break;
-                }
+                if (!c.may_mutate(incoming, boot, worker_id)) { reply_err(ch, f.kind, "stale authority"); break; }
                 DurabilityRequirement dur;
                 dur.min_replicas = 1;
                 auto obj_res = c.sf.define_object(static_cast<ObjectKind>(kind_u8), size,
@@ -344,15 +322,7 @@ void handle_connection(Coordinator& c, TcpChannel ch) {
                     reply_err(ch, f.kind, "COMMIT: malformed body"); break;
                 }
                 std::lock_guard<std::mutex> lg(c.auth_mutex);
-                const AuthorityEnvelope cur = c.sf.authority();
-                if (!incoming.is_strictly_newer_than(cur)) {
-                    std::printf("coordinator: stale authority rejected "
-                                "(epoch=%s boot=%s gen=%s) current_epoch=%s\n",
-                                incoming.epoch.str().c_str(), incoming.boot.str().c_str(),
-                                incoming.generation.str().c_str(), cur.epoch.str().c_str());
-                    reply_err(ch, f.kind, "stale authority");
-                    break;
-                }
+                if (!c.may_mutate(incoming, boot, worker_id)) { reply_err(ch, f.kind, "stale authority"); break; }
                 const std::uint64_t did = c.dispatch_counter.fetch_add(1);
                 c.sf.set_authority(incoming);
                 ByteWriter out;
@@ -385,9 +355,10 @@ void handle_connection(Coordinator& c, TcpChannel ch) {
                 if (!r.read_blob(path)) { reply_err(ch, f.kind, "RECOVER: missing path"); break; }
                 const std::filesystem::path sp = blob_str(path).empty()
                     ? c.metadata_path : std::filesystem::path(blob_str(path));
-                Status st;
-                st = c.sf.recover(sp);
+                std::lock_guard<std::mutex> lg(c.auth_mutex);
+                const Status st = c.sf.recover(sp);
                 if (st.failed()) { reply_err(ch, f.kind, st.to_string()); break; }
+                c.recovered = true;
                 c.reset_authority_baseline();
                 Bytes empty;
                 reply_ok(ch, f.kind, empty);
@@ -419,8 +390,13 @@ int main(int argc, char** argv) {
     std::uint16_t port = 5005;
     if (argc > 1) {
         std::uint64_t p = 0;
-        const auto res = std::from_chars(argv[1], argv[1] + std::strlen(argv[1]), p);
-        if (res.ec == std::errc()) port = static_cast<std::uint16_t>(p);
+        const char* end = argv[1] + std::strlen(argv[1]);
+        const auto res = std::from_chars(argv[1], end, p);
+        if (res.ec != std::errc() || res.ptr != end || p > 65535) {
+            std::fprintf(stderr, "usage: storage_fabric_coordinator [port 0-65535] [metadata file] [root]\n");
+            return 2;
+        }
+        port = static_cast<std::uint16_t>(p);
     }
     const std::filesystem::path metadata_path = (argc > 2) ? argv[2] : std::filesystem::path();
     const std::filesystem::path root = (argc > 3)
@@ -435,6 +411,7 @@ int main(int argc, char** argv) {
     c->metadata_path = metadata_path;
     c->coord_root = root;
     std::error_code ec;
+    const bool had_metadata = !metadata_path.empty() && std::filesystem::exists(metadata_path, ec);
     std::filesystem::create_directories(root, ec);
 
     // Authority baseline: epoch 1, nil boot, nil generation. The first live
@@ -462,6 +439,7 @@ int main(int argc, char** argv) {
         std::printf("coordinator: listen failed: %s\n", ls.to_string().c_str());
         return 1;
     }
+    port = listener.port();   // the one the system chose, for port 0.
     g_port.store(port);
     std::signal(SIGINT, on_sigint);
     std::thread watcher(watchdog);
@@ -481,20 +459,38 @@ int main(int argc, char** argv) {
             break;
         }
         std::thread th([c, chv = std::move(ch.value())]() mutable {
-            handle_connection(*c, std::move(chv));
+            // One worker's request must not end the coordinator for all of them.
+            try {
+                handle_connection(*c, std::move(chv));
+            } catch (const std::exception& e) {
+                std::printf("coordinator: connection failed: %s\n", e.what());
+                std::lock_guard<std::mutex> lg(c->auth_mutex);
+                c->sf.new_coordinator_epoch();
+                c->reset_authority_baseline();
+            }
         });
         th.detach();
     }
 
     listener.close();
+    int rc = 0;
     if (!c->metadata_path.empty()) {
-        const Status st = c->sf.save(c->metadata_path);
-        std::printf("coordinator: saved metadata to %s ok=%d\n",
-                    c->metadata_path.string().c_str(), st.ok() ? 1 : 0);
-        if (st.failed()) std::printf("coordinator: save: %s\n", st.to_string().c_str());
+        // Metadata from an earlier run that nobody recovered is not overwritten
+        // with a state that knows nothing of it.
+        std::filesystem::path target = c->metadata_path;
+        std::lock_guard<std::mutex> lg(c->auth_mutex);
+        if (had_metadata && !c->recovered) target += ".unrecovered-session";
+        if (target != c->metadata_path && c->sf.object_count() == 0) {
+            std::printf("coordinator: %s was not recovered in this run; left as it is\n", c->metadata_path.string().c_str());
+        } else {
+            const Status st = c->sf.save(target);
+            std::printf("coordinator: saved metadata to %s ok=%d\n",
+                        target.string().c_str(), st.ok() ? 1 : 0);
+            if (st.failed()) { std::printf("coordinator: save: %s\n", st.to_string().c_str()); rc = 1; }
+        }
     } else {
         std::printf("coordinator: no metadata path; skipping save\n");
     }
     std::printf("coordinator: exiting\n");
-    return 0;
+    return rc;
 }

@@ -8,8 +8,7 @@
 
 using namespace storagefabric;
 
-// Build a planner candidate from the LIVE backend descriptor (the registry copy is
-// only updated at registration, so live set_health changes are read from the backend).
+// Build a planner candidate from the live backend descriptor.
 static TierCandidate live_candidate(const StorageFabric& sf, StorageBackendId id) {
     const BackendDescriptor& d = sf.backend(id)->descriptor();
     const StorageTier* t = sf.tier(d.tier);
@@ -134,11 +133,9 @@ int main() {
                 to_string(sp.ranked[0].constraint));
     for (const auto& n : sp.notes) std::printf("  note: %s\n", n.c_str());
 
-    std::printf("\n== explain_backend (registry copy) ==\n");
+    std::printf("\n== explain_backend (live health) ==\n");
     std::printf("  %s\n", sf.explain_backend(local).c_str());
     std::printf("  %s\n", sf.explain_backend(synth).c_str());
-    std::printf("  note: set_health updates the live backend descriptor; the registry copy used by "
-                "explain_backend reflects only registration-time state.\n");
 
     std::filesystem::remove_all(root, ec);
     std::printf("EX11_OK\n");

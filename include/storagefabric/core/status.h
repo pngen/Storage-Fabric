@@ -180,8 +180,8 @@ private:
     [[noreturn]] void throw_failure() const {
         throw std::runtime_error("Storage Fabric Result failure: " + status_.to_string());
     }
-    T value_{};
     bool ok_{false};
+    T value_{};
     Status status_{StatusCode::Internal, "empty result"};
 };
 

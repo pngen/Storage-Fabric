@@ -4,6 +4,7 @@
 // score. Hard constraints reject a candidate outright; soft factors weight it.
 // Tie-breaking is deterministic by (score, backend id).
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>

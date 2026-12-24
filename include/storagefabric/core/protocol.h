@@ -36,7 +36,7 @@ enum class WireMessageKind : std::uint16_t {
     GOODBYE = 13,
 };
 
-inline const char* to_string(WireMessageKind) noexcept;
+const char* to_string(WireMessageKind) noexcept;
 
 struct Frame {
     WireMessageKind kind{WireMessageKind::PING};

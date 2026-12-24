@@ -67,40 +67,6 @@ std::string blob_str(ByteSpan b) {
     return std::string(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
-// Workaround for the library's TcpChannel::recv_frame, which decodes only the
-// 16-byte header and therefore rejects any payload-bearing frame ("truncated
-// payload"). This reader uses the public recv_exact() to pull the full header +
-// payload and validates it with the public decode_frame().
-Result<Frame> recv_frame_local(TcpChannel& ch) {
-    auto h = ch.recv_exact(kFrameHeaderSize);
-    if (h.failed()) return Result<Frame>::failure(h.error_code(), h.error_message());
-    ByteReader hr(ByteSpan(h.value().data(), h.value().size()));
-    std::uint32_t magic = 0, crc = 0, len = 0;
-    std::uint16_t ver = 0, kind = 0;
-    if (!hr.read_u32(magic) || !hr.read_u16(ver) || !hr.read_u16(kind) ||
-        !hr.read_u32(len) || !hr.read_u32(crc)) {
-        return Result<Frame>::failure(StatusCode::Truncated, "bad frame header");
-    }
-    if (magic != kFrameMagic) return Result<Frame>::failure(StatusCode::ProtocolError, "bad magic");
-    if (ver != kProtocolVersion) return Result<Frame>::failure(StatusCode::ProtocolError, "unsupported version");
-    if (len > kMaxFramePayload) return Result<Frame>::failure(StatusCode::Overflow, "oversized payload");
-    Bytes payload;
-    if (len > 0) {
-        auto p = ch.recv_exact(len);
-        if (p.failed()) return Result<Frame>::failure(p.error_code(), p.error_message());
-        payload = std::move(p.value());
-    }
-    Bytes full;
-    full.reserve(kFrameHeaderSize + payload.size());
-    full.insert(full.end(), h.value().begin(), h.value().end());
-    full.insert(full.end(), payload.begin(), payload.end());
-    std::size_t consumed = 0;
-    auto df = decode_frame(ByteSpan(full.data(), full.size()), consumed);
-    if (df.failed()) return Result<Frame>::failure(df.error_code(), df.error_message());
-    return df.value();
-}
-
-
 void put_authority(ByteWriter& w, const AuthorityEnvelope& a) {
     w.put_u64(a.epoch.value());
     w.put_u64(a.boot.value());
@@ -131,7 +97,7 @@ struct Reply {
 Reply rpc(TcpChannel& ch, WireMessageKind kind, const Bytes& payload, const std::string& rpcName) {
     Status s = ch.send_frame(Frame{kind, payload});
     if (s.failed()) return Reply{false, {}, "send(" + rpcName + ") failed: " + s.to_string()};
-    auto fr = recv_frame_local(ch);
+    auto fr = ch.recv_frame();
     if (fr.failed()) return Reply{false, {}, std::string("recv(") + status_name(fr.error_code()) + "): " + fr.error_message()};
     ByteReader r(ByteSpan(fr.value().payload.data(), fr.value().payload.size()));
     std::uint8_t okb = 0;
@@ -155,7 +121,14 @@ int main(int argc, char** argv) {
     std::uint16_t port = 5005;
     std::string host = "127.0.0.1";
     std::uint64_t worker_id = (now_ns() & 0xFFFF) ^ 1;
-    if (argc > 1) { std::uint64_t p = 0; if (parse_u64(argv[1], p)) port = static_cast<std::uint16_t>(p); }
+    if (argc > 1) {
+        std::uint64_t p = 0;
+        if (!parse_u64(argv[1], p) || p == 0 || p > 65535) {
+            std::fprintf(stderr, "usage: storage_fabric_worker [port 1-65535] [host] [workerId]\n");
+            return 2;
+        }
+        port = static_cast<std::uint16_t>(p);
+    }
     if (argc > 2) host = argv[2];
     if (argc > 3) { std::uint64_t w = 0; if (parse_u64(argv[3], w) && w != 0) worker_id = w; }
 
@@ -172,7 +145,7 @@ int main(int argc, char** argv) {
         Status s = ch.send_frame(Frame{WireMessageKind::HELLO, w.take()});
         if (s.failed()) { std::fprintf(stderr, "worker: HELLO send failed: %s\n", s.to_string().c_str()); return 1; }
     }
-    auto hello = recv_frame_local(ch);
+    auto hello = ch.recv_frame();
     if (hello.failed()) {
         std::fprintf(stderr, "worker: handshake recv failed: code=%s msg=%s\n",
                      status_name(hello.error_code()), hello.error_message().c_str());
@@ -222,6 +195,7 @@ int main(int argc, char** argv) {
             std::uint64_t size = 0;
             std::string text;
             if (!(ss >> size)) { std::printf("  usage: create <size> <text>\n"); continue; }
+            if (size > kMaxFramePayload - 64) { std::printf("  create: the size exceeds one frame\n"); continue; }
             std::getline(ss, text);
             if (!text.empty() && text.front() == ' ') text.erase(text.begin());
             const Bytes content = build_content(size, text);

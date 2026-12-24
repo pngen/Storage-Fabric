@@ -31,7 +31,7 @@ Result<std::uint64_t> SyntheticBackend::put(ByteSpan data, const std::string& ke
     auto it = store_.find(key);
     const std::uint64_t old = (it == store_.end()) ? 0 : static_cast<std::uint64_t>(it->second.size());
     const std::uint64_t net = static_cast<std::uint64_t>(data.size()) - old;
-    if (used_bytes_ + net > profile_.total_bytes) {
+    if (used_bytes_ + net > std::min(profile_.total_bytes, profile_.free_bytes)) {
         return Status(StatusCode::InsufficientCapacity, "synthetic capacity exhausted");
     }
     Bytes copy(data.begin(), data.end());
@@ -86,9 +86,10 @@ Result<std::vector<std::string>> SyntheticBackend::enumerate() const {
 }
 
 Result<BackendCapacity> SyntheticBackend::query_capacity() const {
+    std::lock_guard<std::mutex> guard(io_lock_);
     BackendCapacity cap;
     cap.total_bytes = profile_.total_bytes;
-    cap.free_bytes = profile_.free_bytes;
+    cap.free_bytes = profile_.free_bytes > used_bytes_ ? profile_.free_bytes - used_bytes_ : 0;
     cap.reserved_bytes = 0;
     cap.committed_bytes = used_bytes_;
     cap.unknown = false;
@@ -124,7 +125,14 @@ void SyntheticBackend::set_health(Health h, bool degraded, bool unavailable) {
     desc_.health = h;
 }
 
+void SyntheticBackend::advance_generation() {
+    std::lock_guard<std::mutex> guard(io_lock_);
+    profile_.generation = profile_.generation.next();
+    desc_.generation = profile_.generation;
+}
+
 void SyntheticBackend::set_freshness(Freshness f) {
+    std::lock_guard<std::mutex> guard(io_lock_);
     profile_.freshness = f;
     desc_.freshness = f;
 }

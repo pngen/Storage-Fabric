@@ -36,8 +36,9 @@ struct AccountingTotals {
     std::uint64_t backend_failures{0};
     std::uint64_t participant_restarts{0};
 
+    // Every byte of a held placement is either stored or shared with another one.
     bool is_consistent() const noexcept {
-        return deduplicated_bytes <= physical_bytes;
+        return physical_bytes + deduplicated_bytes == committed_bytes;
     }
 };
 
